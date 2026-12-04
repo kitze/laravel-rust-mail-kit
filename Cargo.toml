@@ -1,0 +1,24 @@
+[package]
+name = "laravel-rust-mail-kit"
+version = "0.2.0"
+edition = "2024"
+rust-version = "1.99"
+license = "MIT"
+authors = ["Kitze <kitze@kitze.io>"]
+repository = "https://github.com/kitze/laravel-rust-mail-kit"
+readme = "README.md"
+description = "Async SMTP transport, local-dev /_mail preview inbox, and branded transactional HTML/text email templates for Laravel for Rust."
+keywords = ["laravel", "mail", "smtp", "email", "templates"]
+categories = ["web-programming", "email"]
+
+[dependencies]
+laravel-rust = { version = "0.2.0", default-features = false }
+lettre = { version = "0.11", default-features = false, features = ["smtp-transport", "hostname", "tokio1", "tokio1-rustls-tls"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+tracing = "0.1"
+url = "2.5"
+
+[dev-dependencies]
+tokio = { version = "1", features = ["macros", "net", "io-util", "rt-multi-thread", "time"] }
