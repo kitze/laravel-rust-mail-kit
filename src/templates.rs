@@ -1,4 +1,4 @@
-use std::fmt::Write as _;
+use std::fmt::{self, Write as _};
 
 use laravel::config::Config;
 use laravel::context::Context;
@@ -94,10 +94,25 @@ pub fn validate_accent_color(raw: &str) -> Result<String, MailKitError> {
 fn validate_support_email(raw: &str) -> Result<String, MailKitError> {
     let trimmed = raw.trim();
     if trimmed.is_empty()
+        || trimmed.len() > 254
         || trimmed.bytes().any(|b| {
             b.is_ascii_control()
                 || b.is_ascii_whitespace()
-                || matches!(b, b'<' | b'>' | b'"' | b'\'' | b':')
+                || matches!(
+                    b,
+                    b'<' | b'>'
+                        | b'"'
+                        | b'\''
+                        | b':'
+                        | b'?'
+                        | b'#'
+                        | b'&'
+                        | b'%'
+                        | b','
+                        | b';'
+                        | b'/'
+                        | b'\\'
+                )
         })
     {
         return Err(MailKitError::InvalidBrand(format!(
@@ -109,7 +124,17 @@ fn validate_support_email(raw: &str) -> Result<String, MailKitError> {
             "Invalid support email '{trimmed}'; missing '@'."
         )));
     };
-    if local.is_empty() || domain.is_empty() || domain.contains('@') {
+    if local.is_empty()
+        || domain.is_empty()
+        || domain.contains('@')
+        || domain.starts_with('.')
+        || domain.ends_with('.')
+        || domain.contains("..")
+        || !domain.contains('.')
+        || !domain
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-'))
+    {
         return Err(MailKitError::InvalidBrand(format!(
             "Invalid support email '{trimmed}'."
         )));
@@ -458,12 +483,32 @@ fn append_text_footer(text: &mut String, brand: &ValidatedBrand, safety_note: Op
 }
 
 /// 1. Email address verification transactional template.
-#[derive(Debug, Clone, PartialEq, Eq)]
+///
+/// `Debug` redacts `verify_url` so single-use verification tokens cannot leak into logs.
+#[derive(Clone, PartialEq, Eq)]
 pub struct VerificationEmailTemplate {
     pub verify_url: String,
     pub user_name: Option<String>,
     pub expires_in: Option<String>,
     pub brand: Option<MailBrand>,
+}
+
+impl fmt::Debug for VerificationEmailTemplate {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("VerificationEmailTemplate")
+            .field(
+                "verify_url",
+                &if self.verify_url.trim().is_empty() {
+                    ""
+                } else {
+                    "[REDACTED]"
+                },
+            )
+            .field("user_name", &self.user_name)
+            .field("expires_in", &self.expires_in)
+            .field("brand", &self.brand)
+            .finish()
+    }
 }
 
 impl VerificationEmailTemplate {
@@ -578,12 +623,32 @@ impl Mailable for VerificationEmailTemplate {
 }
 
 /// 2. Password reset transactional template.
-#[derive(Debug, Clone, PartialEq, Eq)]
+///
+/// `Debug` redacts `reset_url` so single-use password reset tokens cannot leak into logs.
+#[derive(Clone, PartialEq, Eq)]
 pub struct ResetPasswordEmailTemplate {
     pub reset_url: String,
     pub user_name: Option<String>,
     pub expires_in: Option<String>,
     pub brand: Option<MailBrand>,
+}
+
+impl fmt::Debug for ResetPasswordEmailTemplate {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ResetPasswordEmailTemplate")
+            .field(
+                "reset_url",
+                &if self.reset_url.trim().is_empty() {
+                    ""
+                } else {
+                    "[REDACTED]"
+                },
+            )
+            .field("user_name", &self.user_name)
+            .field("expires_in", &self.expires_in)
+            .field("brand", &self.brand)
+            .finish()
+    }
 }
 
 impl ResetPasswordEmailTemplate {
@@ -696,12 +761,32 @@ impl Mailable for ResetPasswordEmailTemplate {
 }
 
 /// 3. Change email confirmation transactional template.
-#[derive(Debug, Clone, PartialEq, Eq)]
+///
+/// `Debug` redacts `confirm_url` so single-use confirmation tokens cannot leak into logs.
+#[derive(Clone, PartialEq, Eq)]
 pub struct ChangeEmailTemplate {
     pub confirm_url: String,
     pub new_email: Option<String>,
     pub user_name: Option<String>,
     pub brand: Option<MailBrand>,
+}
+
+impl fmt::Debug for ChangeEmailTemplate {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ChangeEmailTemplate")
+            .field(
+                "confirm_url",
+                &if self.confirm_url.trim().is_empty() {
+                    ""
+                } else {
+                    "[REDACTED]"
+                },
+            )
+            .field("new_email", &self.new_email)
+            .field("user_name", &self.user_name)
+            .field("brand", &self.brand)
+            .finish()
+    }
 }
 
 impl ChangeEmailTemplate {

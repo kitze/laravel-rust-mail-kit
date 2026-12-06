@@ -295,27 +295,101 @@ pub async fn handle_get_message(
     Ok(json_no_store(message))
 }
 
+fn ensure_same_origin_mutation(request: &Request) -> laravel::Result<()> {
+    if let Some(fetch_site) = request.header("sec-fetch-site").map(str::trim)
+        && !fetch_site.is_empty()
+        && !fetch_site.eq_ignore_ascii_case("same-origin")
+        && !fetch_site.eq_ignore_ascii_case("none")
+    {
+        return Err(laravel::abort_with(
+            403,
+            "Cross-origin requests to the mail preview API are forbidden.",
+        ));
+    }
+
+    if let Some(origin) = request
+        .header("origin")
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if origin.eq_ignore_ascii_case("null") {
+            return Err(laravel::abort_with(
+                403,
+                "Cross-origin requests to the mail preview API are forbidden.",
+            ));
+        }
+        let parsed_origin = url::Url::parse(origin).map_err(|_| {
+            laravel::abort_with(
+                403,
+                "Cross-origin requests to the mail preview API are forbidden.",
+            )
+        })?;
+        let Some(origin_host) = parsed_origin.host_str() else {
+            return Err(laravel::abort_with(
+                403,
+                "Cross-origin requests to the mail preview API are forbidden.",
+            ));
+        };
+        let Some(host_header) = request
+            .header("host")
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            return Err(laravel::abort_with(
+                403,
+                "Cross-origin requests to the mail preview API are forbidden.",
+            ));
+        };
+        let expected_host_url =
+            url::Url::parse(&format!("{}://{host_header}", parsed_origin.scheme())).map_err(
+                |_| {
+                    laravel::abort_with(
+                        403,
+                        "Cross-origin requests to the mail preview API are forbidden.",
+                    )
+                },
+            )?;
+        let same_host = expected_host_url
+            .host_str()
+            .is_some_and(|h| h.eq_ignore_ascii_case(origin_host));
+        let same_port =
+            parsed_origin.port_or_known_default() == expected_host_url.port_or_known_default();
+        if !same_host || !same_port {
+            return Err(laravel::abort_with(
+                403,
+                "Cross-origin requests to the mail preview API are forbidden.",
+            ));
+        }
+    }
+
+    Ok(())
+}
+
 /// `DELETE /_mail/api/messages` — Clears all captured preview messages.
 pub async fn handle_clear_messages(
     config: Section<MailKitConfig>,
     mailbox: Inject<PreviewMailbox>,
+    request: Request,
 ) -> laravel::Result<Response> {
-    clear_messages_inner(&config, &mailbox)
+    clear_messages_inner(&config, &mailbox, &request)
 }
 
 /// `POST /_mail/api/clear` — Clears all captured preview messages.
 pub async fn handle_clear_messages_post(
     config: Section<MailKitConfig>,
     mailbox: Inject<PreviewMailbox>,
+    request: Request,
 ) -> laravel::Result<Response> {
-    clear_messages_inner(&config, &mailbox)
+    clear_messages_inner(&config, &mailbox, &request)
 }
 
 fn clear_messages_inner(
     config: &MailKitConfig,
     mailbox: &PreviewMailbox,
+    request: &Request,
 ) -> laravel::Result<Response> {
     ensure_preview_allowed(config)?;
+    ensure_same_origin_mutation(request)?;
     let cleared = mailbox.clear();
     Ok(json_no_store(json!({ "cleared": cleared })))
 }
@@ -325,8 +399,10 @@ pub async fn handle_delete_message(
     Params(id): Params<String>,
     config: Section<MailKitConfig>,
     mailbox: Inject<PreviewMailbox>,
+    request: Request,
 ) -> laravel::Result<Response> {
     ensure_preview_allowed(&config)?;
+    ensure_same_origin_mutation(&request)?;
     if !mailbox.delete(&id) {
         return Err(laravel::abort(404));
     }

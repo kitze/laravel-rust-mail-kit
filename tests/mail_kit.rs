@@ -901,3 +901,80 @@ async fn custom_preview_path_mounts_cleanly(app: Application) -> laravel::Result
     app.get("/_mail").await.assert_not_found();
     Ok(())
 }
+
+#[test]
+fn auth_templates_redact_debug_and_support_email_blocks_mailto_injection() {
+    let verify = VerificationEmailTemplate::new("https://example.com/verify/secret-path-token?t=V1");
+    let reset = ResetPasswordEmailTemplate::new("https://example.com/reset?token=SECRET_RESET_99");
+    let change = ChangeEmailTemplate::new("https://example.com/confirm/SECRET_CHANGE_88");
+
+    for (dbg, secret) in [
+        (format!("{verify:?}"), "secret-path-token"),
+        (format!("{reset:?}"), "SECRET_RESET_99"),
+        (format!("{change:?}"), "SECRET_CHANGE_88"),
+    ] {
+        assert!(!dbg.contains(secret), "Debug leaked token: {dbg}");
+        assert!(dbg.contains("[REDACTED]"), "Debug missing redaction: {dbg}");
+    }
+
+    for injected in [
+        "support@example.com?bcc=attacker%40evil.test",
+        "support@example.com#fragment",
+        "support@example.com&subject=phish",
+        "support@example.com,extra@evil.test",
+        "support@localhost",
+    ] {
+        assert!(
+            MailBrand::new("App").support_email(injected).validate().is_err(),
+            "expected mailto injection '{injected}' to be rejected"
+        );
+    }
+}
+
+#[laravel::test(app = create_preview_app)]
+async fn preview_mutations_reject_cross_origin_browser_requests(
+    app: Application,
+) -> laravel::Result<()> {
+    mail::to("alice@example.com")
+        .send(Message::new().subject("Keep me").text("Body"))
+        .await?;
+
+    let mailbox = app.resolve::<PreviewMailbox>().await;
+    assert_eq!(mailbox.len(), 1);
+    let msg_id = mailbox.list()[0].id.clone();
+
+    // Cross-site simple form POST must be rejected with 403 and keep mailbox intact.
+    app.post("/_mail/api/clear")
+        .header("sec-fetch-site", "cross-site")
+        .header("origin", "https://evil.example")
+        .header("host", "localhost:8000")
+        .await
+        .assert_forbidden();
+    assert_eq!(mailbox.len(), 1);
+
+    // Mismatched Origin (even without Sec-Fetch-Site) must be rejected with 403.
+    app.post("/_mail/api/clear")
+        .header("origin", "http://localhost:9999")
+        .header("host", "localhost:8000")
+        .await
+        .assert_forbidden();
+    assert_eq!(mailbox.len(), 1);
+
+    // Cross-site DELETE must also be rejected with 403.
+    app.delete(format!("/_mail/api/messages/{msg_id}"))
+        .header("sec-fetch-site", "cross-site")
+        .await
+        .assert_forbidden();
+    assert_eq!(mailbox.len(), 1);
+
+    // Same-origin UI request succeeds.
+    app.delete("/_mail/api/messages")
+        .header("sec-fetch-site", "same-origin")
+        .header("origin", "http://localhost:8000")
+        .header("host", "localhost:8000")
+        .await
+        .assert_ok();
+    assert!(mailbox.is_empty());
+
+    Ok(())
+}
