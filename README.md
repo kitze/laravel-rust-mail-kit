@@ -201,7 +201,7 @@ Async SMTP transport, local\-dev /\_mail preview inbox, and branded transactiona
 
 # laravel-rust-mail-kit
 
-Async **SMTP transport**, local-dev **`/_mail` preview inbox**, and **branded transactional HTML/text email templates** for **Laravel for Rust** (`laravel-rust >= 0.2.0`).
+Async **SMTP transport**, local-dev **`/_mail` preview inbox**, and **branded transactional HTML/text email templates** for **Laravel for Rust** (`laravel-rust >= 0.3.0`).
 
 ## Features
 
