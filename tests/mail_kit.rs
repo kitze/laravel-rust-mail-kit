@@ -978,3 +978,215 @@ async fn preview_mutations_reject_cross_origin_browser_requests(
 
     Ok(())
 }
+
+#[laravel::test(app = create_production_app_with_preview_flag_true)]
+async fn preview_transport_refuses_delivery_in_production(
+    app: Application,
+) -> laravel::Result<()> {
+    let err = mail::to("vip@example.com")
+        .send(Message::new().subject("Receipt").text("Body"))
+        .await
+        .expect_err("preview mailer must fail in production instead of silently succeeding");
+    assert!(
+        err.to_string().contains("production"),
+        "unexpected error: {err}"
+    );
+
+    let mailbox = app.resolve::<PreviewMailbox>().await;
+    assert!(
+        mailbox.is_empty(),
+        "production send failure must leave preview mailbox empty"
+    );
+
+    Ok(())
+}
+
+#[test]
+fn mailer_name_collision_smtp_host_port_and_support_email_validation() {
+    // Mailer name collisions
+    let mut cfg = MailKitConfig::default();
+    assert!(cfg.validate_mailer_names().is_ok());
+
+    cfg.smtp_mailer_name = "shared".into();
+    cfg.preview_mailer_name = "shared".into();
+    assert!(cfg.validate_mailer_names().is_err());
+
+    cfg.smtp_mailer_name = "preview".into();
+    cfg.preview_mailer_name = "preview".into();
+    assert!(cfg.validate_mailer_names().is_err());
+
+    // Invalid preview name falls back to default "preview", colliding with smtp_mailer_name="preview".
+    cfg.smtp_mailer_name = "preview".into();
+    cfg.preview_mailer_name = "bad name!".into();
+    assert!(cfg.validate_mailer_names().is_err());
+
+    // SMTP host validation rejects embedded ports while preserving IPv4/IPv6/hostnames.
+    for valid_host in ["localhost", "smtp.example.com", "127.0.0.1", "::1"] {
+        let smtp_cfg = MailKitConfig::smtp(valid_host, 587, SmtpEncryption::Starttls);
+        assert!(
+            smtp_cfg.validate_smtp_config().is_ok(),
+            "expected valid host: {valid_host}"
+        );
+    }
+    for bad_host in ["smtp.example.com:587", "127.0.0.1:1025", "[::1]:587", "-bad.example.com"] {
+        let smtp_cfg = MailKitConfig::smtp(bad_host, 587, SmtpEncryption::Starttls);
+        assert!(
+            smtp_cfg.validate_smtp_config().is_err(),
+            "expected invalid host: {bad_host}"
+        );
+    }
+
+    // Support email validation rejects malformed local-part dots and invalid domain labels.
+    assert!(
+        MailBrand::new("App")
+            .support_email("support+billing@example.com")
+            .validate()
+            .is_ok()
+    );
+    let overlong_label = format!("help@{}.com", "a".repeat(64));
+    for bad_email in [
+        "support..team@example.com",
+        ".support@example.com",
+        "support.@example.com",
+        "help@-example.com",
+        "help@example-.com",
+        overlong_label.as_str(),
+    ] {
+        assert!(
+            MailBrand::new("App")
+                .support_email(bad_email)
+                .validate()
+                .is_err(),
+            "expected invalid support email: {bad_email}"
+        );
+    }
+}
+
+#[test]
+#[should_panic(expected = "MAIL_SMTP_MAILER_NAME and MAIL_PREVIEW_MAILER_NAME must differ")]
+fn colliding_mailer_names_fail_during_provider_initialization() {
+    let _app = Application::configure()
+        .for_testing(env!("CARGO_MANIFEST_DIR"))
+        .with_providers(|providers| {
+            providers.add(MailKitServiceProvider);
+        })
+        .with_envs([("MAIL_SMTP_MAILER_NAME", "preview")])
+        .create();
+}
+
+#[test]
+fn duplicate_message_ids_get_unique_mailbox_ids_and_delete_independently() {
+    let mailbox = PreviewMailbox::new(10);
+    let make_msg = |subject: &str| laravel_rust_mail_kit::PreviewEmail {
+        id: "dup-id".into(),
+        from: "sender@example.com".into(),
+        to: vec!["alice@example.com".into()],
+        cc: vec![],
+        bcc: vec![],
+        reply_to: vec![],
+        subject: subject.into(),
+        html: Some(format!("<p>{subject}</p>")),
+        text: Some(subject.into()),
+        headers: vec![],
+        tags: vec![],
+        attachments: vec![],
+        received_at: 1_700_000_000,
+    };
+
+    mailbox.record_preview(make_msg("First"));
+    mailbox.record_preview(make_msg("Second"));
+
+    let items = mailbox.list();
+    assert_eq!(items.len(), 2);
+    assert_ne!(items[0].id, items[1].id, "duplicate IDs must be disambiguated");
+    let first_id = items[1].id.clone();
+    let second_id = items[0].id.clone();
+    assert_eq!(mailbox.get(&first_id).unwrap().subject, "First");
+    assert_eq!(mailbox.get(&second_id).unwrap().subject, "Second");
+
+    // Deleting the first leaves the second intact.
+    assert!(mailbox.delete(&first_id));
+    assert!(mailbox.get(&first_id).is_none());
+    assert_eq!(mailbox.get(&second_id).unwrap().subject, "Second");
+
+    // Also test HTML rendering for text-only first email activates Plain Text tab.
+    let text_only = laravel_rust_mail_kit::PreviewEmail {
+        id: "txt-1".into(),
+        from: "sender@example.com".into(),
+        to: vec!["alice@example.com".into()],
+        cc: vec![],
+        bcc: vec![],
+        reply_to: vec![],
+        subject: "Text Only".into(),
+        html: None,
+        text: Some("Just text".into()),
+        headers: vec![],
+        tags: vec![],
+        attachments: vec![],
+        received_at: 1_700_000_001,
+    };
+    let rendered = laravel_rust_mail_kit::render_inbox_html("/_mail", &[text_only]);
+    assert!(rendered.contains(r#"class="tab" data-tab="html""#));
+    assert!(rendered.contains(r#"class="tab active" data-tab="text""#));
+    assert!(rendered.contains("loadGeneration"));
+    assert!(rendered.contains("checkedFetch"));
+    assert!(rendered.contains("normalizeTabForMessage"));
+}
+
+#[laravel::test(app = create_preview_app)]
+async fn summary_list_excludes_bodies_while_single_message_returns_full_content(
+    app: Application,
+) -> laravel::Result<()> {
+    mail::to("alice@example.com")
+        .send(
+            Message::new()
+                .subject("Big Email")
+                .html("<h1>Huge HTML Body</h1>")
+                .text("Huge Text Body"),
+        )
+        .await?;
+
+    let summary_resp = app.get("/_mail/api/messages?summary=true").await;
+    summary_resp.assert_ok();
+    let summary_json: Value = summary_resp.json();
+    assert_eq!(summary_json["count"], 1);
+    let item = &summary_json["messages"][0];
+    assert_eq!(item["subject"], "Big Email");
+    assert_eq!(item["hasHtml"], true);
+    assert_eq!(item["hasText"], true);
+    assert!(item.get("html").is_none(), "summary must exclude html body");
+    assert!(item.get("text").is_none(), "summary must exclude text body");
+
+    let id = item["id"].as_str().unwrap();
+    let full_resp = app.get(format!("/_mail/api/messages/{id}")).await;
+    full_resp.assert_ok();
+    let full_json: Value = full_resp.json();
+    assert_eq!(full_json["html"], "<h1>Huge HTML Body</h1>");
+    assert_eq!(full_json["text"], "Huge Text Body");
+
+    Ok(())
+}
+
+fn create_invalid_preview_path_app() -> Application {
+    Application::configure()
+        .for_testing(env!("CARGO_MANIFEST_DIR"))
+        .with_providers(|providers| {
+            providers.add(MailKitServiceProvider);
+        })
+        .with_envs([
+            ("APP_ENV", "local"),
+            ("MAIL_MAILER", "preview"),
+            ("MAIL_PREVIEW_PATH", "dev/mail"),
+        ])
+        .create()
+}
+
+#[laravel::test(app = create_invalid_preview_path_app)]
+async fn invalid_preview_path_does_not_silently_register_default_route(
+    app: Application,
+) -> laravel::Result<()> {
+    app.get("/_mail").await.assert_not_found();
+    app.get("/_mail/api/messages").await.assert_not_found();
+    app.get("/dev/mail").await.assert_not_found();
+    Ok(())
+}

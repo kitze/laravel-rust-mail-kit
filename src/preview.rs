@@ -11,8 +11,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 
 use crate::config::{
-    DEFAULT_MAIL_PREVIEW_PATH, MAX_MAIL_PREVIEW_CAPACITY, MIN_MAIL_PREVIEW_CAPACITY, MailKitConfig,
-    is_preview_allowed,
+    MAX_MAIL_PREVIEW_CAPACITY, MIN_MAIL_PREVIEW_CAPACITY, MailKitConfig, is_preview_allowed,
 };
 use crate::templates::html_escape;
 
@@ -89,10 +88,39 @@ impl PreviewEmail {
     }
 }
 
+/// Lightweight summary of a [`PreviewEmail`] returned for inbox listings without copying HTML/text bodies.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PreviewEmailSummary {
+    pub id: String,
+    pub from: String,
+    pub to: Vec<String>,
+    pub subject: String,
+    pub received_at: i64,
+    pub has_html: bool,
+    pub has_text: bool,
+    pub attachment_count: usize,
+}
+
+impl From<&PreviewEmail> for PreviewEmailSummary {
+    fn from(msg: &PreviewEmail) -> Self {
+        Self {
+            id: msg.id.clone(),
+            from: msg.from.clone(),
+            to: msg.to.clone(),
+            subject: msg.subject.clone(),
+            received_at: msg.received_at,
+            has_html: msg.html.is_some(),
+            has_text: msg.text.is_some(),
+            attachment_count: msg.attachments.len(),
+        }
+    }
+}
+
 /// Bounded in-memory mailbox holding locally previewed emails (newest first).
 #[derive(Debug, Clone)]
 pub struct PreviewMailbox {
-    inner: Arc<RwLock<VecDeque<PreviewEmail>>>,
+    inner: Arc<RwLock<VecDeque<Arc<PreviewEmail>>>>,
     capacity: usize,
     next_fallback_id: Arc<AtomicU64>,
 }
@@ -115,49 +143,80 @@ impl PreviewMailbox {
         self.capacity
     }
 
-    /// Records a Laravel [`Email`] at the front of the mailbox, evicting oldest entries past capacity.
+    /// Records a Laravel [`Email`] at the front of the mailbox, assigning a unique ID if missing
+    /// or colliding and evicting oldest entries past capacity.
     pub fn record(&self, email: &Email) -> PreviewEmail {
-        let fallback = if email.id().trim().is_empty() {
-            let seq = self.next_fallback_id.fetch_add(1, Ordering::Relaxed);
-            Some(format!("preview-{seq}"))
-        } else {
-            None
-        };
-        let entry = PreviewEmail::from_email_with_fallback_id(email, fallback);
-        self.record_preview(entry.clone());
-        entry
+        let entry = PreviewEmail::from_email_with_fallback_id(email, Some(String::new()));
+        let stored = self.insert_unique(entry);
+        (*stored).clone()
     }
 
-    /// Records a pre-constructed [`PreviewEmail`] at the front of the mailbox.
+    /// Records a pre-constructed [`PreviewEmail`] at the front of the mailbox, assigning a unique
+    /// ID if empty or colliding with an existing entry.
     pub fn record_preview(&self, message: PreviewEmail) {
+        let _ = self.insert_unique(message);
+    }
+
+    fn insert_unique(&self, mut message: PreviewEmail) -> Arc<PreviewEmail> {
         let mut guard = self
             .inner
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        guard.push_front(message);
+        while message.id.trim().is_empty() || guard.iter().any(|entry| entry.id == message.id) {
+            let seq = self.next_fallback_id.fetch_add(1, Ordering::Relaxed);
+            message.id = format!("preview-{seq}");
+        }
+        let arc = Arc::new(message);
+        guard.push_front(Arc::clone(&arc));
         while guard.len() > self.capacity {
             guard.pop_back();
         }
+        arc
+    }
+
+    /// Returns shallow `Arc` handles to all stored emails ordered newest-first without copying bodies.
+    #[must_use]
+    pub fn list_shared(&self) -> Vec<Arc<PreviewEmail>> {
+        let guard = self
+            .inner
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.iter().map(Arc::clone).collect()
+    }
+
+    /// Returns lightweight summaries of all stored emails ordered newest-first (excluding bodies).
+    #[must_use]
+    pub fn list_summaries(&self) -> Vec<PreviewEmailSummary> {
+        let snapshot = self.list_shared();
+        snapshot
+            .iter()
+            .map(|msg| PreviewEmailSummary::from(msg.as_ref()))
+            .collect()
     }
 
     /// Returns all stored emails ordered newest-first.
     #[must_use]
     pub fn list(&self) -> Vec<PreviewEmail> {
+        self.list_shared()
+            .into_iter()
+            .map(|arc| (*arc).clone())
+            .collect()
+    }
+
+    /// Finds a single email by its `id`, returning a shallow `Arc` handle.
+    #[must_use]
+    pub fn get_shared(&self, id: &str) -> Option<Arc<PreviewEmail>> {
         let guard = self
             .inner
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        guard.iter().cloned().collect()
+        guard.iter().find(|msg| msg.id == id).map(Arc::clone)
     }
 
     /// Finds a single email by its `id`.
     #[must_use]
     pub fn get(&self, id: &str) -> Option<PreviewEmail> {
-        let guard = self
-            .inner
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        guard.iter().find(|msg| msg.id == id).cloned()
+        self.get_shared(id).map(|arc| (*arc).clone())
     }
 
     /// Deletes the email matching `id`, returning `true` if one was removed.
@@ -249,6 +308,12 @@ fn json_no_store<T: Serialize>(value: T) -> Response {
         .with_header("x-content-type-options", "nosniff")
 }
 
+#[derive(Serialize)]
+struct MessageListResponse<T> {
+    count: usize,
+    messages: Vec<T>,
+}
+
 /// `GET /_mail` — Self-contained HTML preview inbox UI (strictly non-production).
 pub async fn handle_inbox_ui(
     config: Section<MailKitConfig>,
@@ -256,11 +321,9 @@ pub async fn handle_inbox_ui(
 ) -> laravel::Result<Response> {
     ensure_preview_allowed(&config)?;
 
-    let prefix = config
-        .normalized_preview_path()
-        .unwrap_or_else(|_| DEFAULT_MAIL_PREVIEW_PATH.to_owned());
-    let messages = mailbox.list();
-    let html = render_inbox_html(&prefix, &messages);
+    let prefix = config.normalized_preview_path()?;
+    let messages = mailbox.list_shared();
+    let html = render_inbox_html_refs(&prefix, &messages);
 
     Ok(Response::new(html)
         .with_header("content-type", "text/html; charset=utf-8")
@@ -269,17 +332,40 @@ pub async fn handle_inbox_ui(
         .with_header("x-frame-options", "SAMEORIGIN"))
 }
 
-/// `GET /_mail/api/messages` — Lists all captured preview messages as JSON.
+/// `GET /_mail/api/messages` — Lists captured preview messages as JSON.
+///
+/// Pass `?summary=true` to return lightweight metadata summaries without HTML/text bodies.
 pub async fn handle_list_messages(
     config: Section<MailKitConfig>,
     mailbox: Inject<PreviewMailbox>,
+    request: Request,
 ) -> laravel::Result<Response> {
     ensure_preview_allowed(&config)?;
-    let messages = mailbox.list();
-    Ok(json_no_store(json!({
-        "count": messages.len(),
-        "messages": messages,
-    })))
+    let summary_only = request
+        .uri()
+        .query()
+        .is_some_and(|q| {
+            q.split('&').any(|pair| {
+                matches!(
+                    pair.split_once('='),
+                    Some(("summary", "true" | "1")) | Some(("fields", "summary"))
+                )
+            })
+        });
+    if summary_only {
+        let messages = mailbox.list_summaries();
+        Ok(json_no_store(MessageListResponse {
+            count: messages.len(),
+            messages,
+        }))
+    } else {
+        let snapshot = mailbox.list_shared();
+        let messages: Vec<&PreviewEmail> = snapshot.iter().map(Arc::as_ref).collect();
+        Ok(json_no_store(MessageListResponse {
+            count: messages.len(),
+            messages,
+        }))
+    }
 }
 
 /// `GET /_mail/api/messages/{id}` — Fetches a single captured preview message or `404`.
@@ -289,10 +375,10 @@ pub async fn handle_get_message(
     mailbox: Inject<PreviewMailbox>,
 ) -> laravel::Result<Response> {
     ensure_preview_allowed(&config)?;
-    let Some(message) = mailbox.get(&id) else {
+    let Some(message) = mailbox.get_shared(&id) else {
         return Err(laravel::abort(404));
     };
-    Ok(json_no_store(message))
+    Ok(json_no_store(message.as_ref()))
 }
 
 fn ensure_same_origin_mutation(request: &Request) -> laravel::Result<()> {
@@ -416,6 +502,16 @@ pub async fn handle_delete_message(
 /// sandboxed HTML preview iframe.
 #[must_use]
 pub fn render_inbox_html(base_path: &str, messages: &[PreviewEmail]) -> String {
+    let refs: Vec<&PreviewEmail> = messages.iter().collect();
+    render_inbox_html_slice(base_path, &refs)
+}
+
+fn render_inbox_html_refs(base_path: &str, messages: &[Arc<PreviewEmail>]) -> String {
+    let refs: Vec<&PreviewEmail> = messages.iter().map(Arc::as_ref).collect();
+    render_inbox_html_slice(base_path, &refs)
+}
+
+fn render_inbox_html_slice(base_path: &str, messages: &[&PreviewEmail]) -> String {
     let safe_base_json = serde_json::to_string(base_path)
         .unwrap_or_else(|_| "\"/_mail\"".to_owned())
         .replace("</", "<\\/");
@@ -486,14 +582,17 @@ pub fn render_inbox_html(base_path: &str, messages: &[PreviewEmail]) -> String {
             headers_html.push_str("<tr><td colspan=\"2\">No custom headers.</td></tr>");
         }
 
-        let iframe_section = if first.html.is_some() {
+        let has_html = first.html.is_some();
+        let html_tab_cls = if has_html { " active" } else { "" };
+        let text_tab_cls = if has_html { "" } else { " active" };
+        let iframe_section = if has_html {
             format!(
                 r#"<iframe id="preview-frame" class="preview-frame" sandbox="" srcdoc="{html_srcdoc}" title="Email HTML Preview"></iframe>"#
             )
         } else {
             r#"<iframe id="preview-frame" class="preview-frame hidden" sandbox="" srcdoc="" title="Email HTML Preview"></iframe>"#.to_owned()
         };
-        let text_hidden = if first.html.is_some() { " hidden" } else { "" };
+        let text_hidden = if has_html { " hidden" } else { "" };
 
         format!(
             r#"<div class="detail-head">
@@ -503,8 +602,8 @@ pub fn render_inbox_html(base_path: &str, messages: &[PreviewEmail]) -> String {
   </div>
   <div class="detail-meta" id="detail-meta">{meta_rows}</div>
   <div class="tabs">
-    <button type="button" class="tab active" data-tab="html">HTML</button>
-    <button type="button" class="tab" data-tab="text">Plain Text</button>
+    <button type="button" class="tab{html_tab_cls}" data-tab="html">HTML</button>
+    <button type="button" class="tab{text_tab_cls}" data-tab="text">Plain Text</button>
     <button type="button" class="tab" data-tab="headers">Headers &amp; Metadata</button>
   </div>
 </div>
@@ -661,6 +760,14 @@ pub fn render_inbox_html(base_path: &str, messages: &[PreviewEmail]) -> String {
       vertical-align: top;
     }}
     .meta-table th {{ width: 220px; color: var(--muted); font-weight: 600; }}
+    .error-banner {{
+      padding: 10px 16px;
+      background: color-mix(in srgb, var(--danger) 12%, var(--surface));
+      border-bottom: 1px solid color-mix(in srgb, var(--danger) 40%, var(--border));
+      color: var(--danger);
+      font-size: 13px;
+      font-weight: 500;
+    }}
     .hidden {{ display: none !important; }}
   </style>
 </head>
@@ -675,6 +782,7 @@ pub fn render_inbox_html(base_path: &str, messages: &[PreviewEmail]) -> String {
       <button type="button" class="btn btn-danger" id="btn-clear">Clear All</button>
     </div>
   </header>
+  <div id="error-banner" class="error-banner hidden" role="alert"></div>
   <main>
     <aside id="msg-list">{list_items}</aside>
     <section class="detail" id="detail-pane">{initial_preview}</section>
@@ -684,17 +792,48 @@ pub fn render_inbox_html(base_path: &str, messages: &[PreviewEmail]) -> String {
       const API_BASE = {safe_base_json};
       let messages = [];
       let selectedId = null;
+      let selectedMessage = null;
       let activeTab = "html";
+      let loadGeneration = 0;
+      let detailGeneration = 0;
 
       const listEl = document.getElementById("msg-list");
       const detailEl = document.getElementById("detail-pane");
       const countEl = document.getElementById("msg-count");
+      const errorEl = document.getElementById("error-banner");
+
+      function showError(message) {{
+        errorEl.textContent = message || "Mailbox request failed.";
+        errorEl.classList.remove("hidden");
+      }}
+
+      function clearError() {{
+        errorEl.textContent = "";
+        errorEl.classList.add("hidden");
+      }}
+
+      async function checkedFetch(url, options) {{
+        const response = await fetch(url, options);
+        if (!response.ok) {{
+          throw new Error("Mailbox request failed (HTTP " + response.status + ")");
+        }}
+        return response;
+      }}
 
       function el(tag, className, text) {{
         const node = document.createElement(tag);
         if (className) node.className = className;
         if (text !== undefined && text !== null) node.textContent = String(text);
         return node;
+      }}
+
+      function normalizeTabForMessage(msg) {{
+        if (!msg) return;
+        if (activeTab === "html" && !msg.html && msg.text) {{
+          activeTab = "text";
+        }} else if (activeTab === "text" && !msg.text && msg.html) {{
+          activeTab = "html";
+        }}
       }}
 
       function renderList() {{
@@ -711,11 +850,6 @@ pub fn render_inbox_html(base_path: &str, messages: &[PreviewEmail]) -> String {
           btn.dataset.id = msg.id;
           btn.appendChild(el("div", "msg-subject", msg.subject || "(no subject)"));
           btn.appendChild(el("div", "msg-meta", (msg.to || []).join(", ")));
-          btn.addEventListener("click", () => {{
-            selectedId = msg.id;
-            renderList();
-            renderDetail(msg);
-          }});
           listEl.appendChild(btn);
         }}
       }}
@@ -741,8 +875,17 @@ pub fn render_inbox_html(base_path: &str, messages: &[PreviewEmail]) -> String {
         const delBtn = el("button", "btn btn-danger", "Delete");
         delBtn.type = "button";
         delBtn.addEventListener("click", async () => {{
-          await fetch(API_BASE + "/api/messages/" + encodeURIComponent(msg.id), {{ method: "DELETE" }});
-          await loadMessages();
+          try {{
+            await checkedFetch(API_BASE + "/api/messages/" + encodeURIComponent(msg.id), {{ method: "DELETE" }});
+            clearError();
+            if (selectedId === msg.id) {{
+              selectedId = null;
+              selectedMessage = null;
+            }}
+            await loadMessages();
+          }} catch (error) {{
+            showError(error && error.message ? error.message : "Failed to delete message.");
+          }}
         }});
         titleRow.appendChild(delBtn);
         head.appendChild(titleRow);
@@ -762,7 +905,6 @@ pub fn render_inbox_html(base_path: &str, messages: &[PreviewEmail]) -> String {
           ["text", "Plain Text"],
           ["headers", "Headers & Metadata"],
         ];
-        if (activeTab === "html" && !msg.html) activeTab = "text";
 
         for (const [key, label] of tabDefs) {{
           const tab = el("button", "tab" + (activeTab === key ? " active" : ""), label);
@@ -813,23 +955,79 @@ pub fn render_inbox_html(base_path: &str, messages: &[PreviewEmail]) -> String {
         detailEl.appendChild(body);
       }}
 
-      async function loadMessages() {{
-        const res = await fetch(API_BASE + "/api/messages", {{ headers: {{ "Accept": "application/json" }} }});
-        if (!res.ok) return;
-        const data = await res.json();
-        messages = data.messages || [];
-        if (!messages.some((m) => m.id === selectedId)) {{
-          selectedId = messages.length ? messages[0].id : null;
+      async function selectMessage(id) {{
+        selectedId = id;
+        if (messages.length) {{
+          renderList();
         }}
-        renderList();
-        renderDetail(messages.find((m) => m.id === selectedId) || null);
+        if (!id) {{
+          selectedMessage = null;
+          renderDetail(null);
+          return;
+        }}
+        const gen = ++detailGeneration;
+        try {{
+          const res = await checkedFetch(API_BASE + "/api/messages/" + encodeURIComponent(id), {{
+            headers: {{ "Accept": "application/json" }},
+          }});
+          const fullMsg = await res.json();
+          if (gen !== detailGeneration || selectedId !== id) return;
+          clearError();
+          selectedMessage = fullMsg;
+          normalizeTabForMessage(fullMsg);
+          renderDetail(fullMsg);
+        }} catch (error) {{
+          if (gen !== detailGeneration) return;
+          showError(error && error.message ? error.message : "Failed to load message.");
+        }}
       }}
+
+      async function loadMessages() {{
+        const generation = ++loadGeneration;
+        try {{
+          const res = await checkedFetch(API_BASE + "/api/messages?summary=true", {{
+            headers: {{ "Accept": "application/json" }},
+          }});
+          const data = await res.json();
+          if (generation !== loadGeneration) return;
+          clearError();
+          messages = data.messages || [];
+          const hadSelected = messages.some((m) => m.id === selectedId);
+          if (!hadSelected) {{
+            selectedId = messages.length ? messages[0].id : null;
+            selectedMessage = null;
+          }}
+          renderList();
+          if (!selectedId) {{
+            renderDetail(null);
+          }} else if (selectedMessage && selectedMessage.id === selectedId) {{
+            renderDetail(selectedMessage);
+          }} else {{
+            await selectMessage(selectedId);
+          }}
+        }} catch (error) {{
+          if (generation !== loadGeneration) return;
+          showError(error && error.message ? error.message : "Unable to refresh mailbox.");
+        }}
+      }}
+
+      listEl.addEventListener("click", (event) => {{
+        const btn = event.target.closest(".msg-item");
+        if (!btn || !btn.dataset.id) return;
+        selectMessage(btn.dataset.id);
+      }});
 
       document.getElementById("btn-refresh").addEventListener("click", loadMessages);
       document.getElementById("btn-clear").addEventListener("click", async () => {{
-        await fetch(API_BASE + "/api/messages", {{ method: "DELETE" }});
-        selectedId = null;
-        await loadMessages();
+        try {{
+          await checkedFetch(API_BASE + "/api/messages", {{ method: "DELETE" }});
+          clearError();
+          selectedId = null;
+          selectedMessage = null;
+          await loadMessages();
+        }} catch (error) {{
+          showError(error && error.message ? error.message : "Failed to clear mailbox.");
+        }}
       }});
 
       loadMessages();

@@ -1,4 +1,5 @@
 use std::fmt;
+use std::net::IpAddr;
 use std::str::FromStr;
 use std::time::Duration;
 
@@ -289,6 +290,18 @@ impl MailKitConfig {
         normalize_mailer_name(&self.preview_mailer_name, DEFAULT_PREVIEW_MAILER_NAME)
     }
 
+    /// Validates that the normalized SMTP and preview mailer names do not collide.
+    pub fn validate_mailer_names(&self) -> Result<(&str, &str), MailKitError> {
+        let smtp = self.normalized_smtp_mailer_name();
+        let preview = self.normalized_preview_mailer_name();
+        if smtp.eq_ignore_ascii_case(preview) {
+            return Err(MailKitError::InvalidConfig(format!(
+                "MAIL_SMTP_MAILER_NAME and MAIL_PREVIEW_MAILER_NAME must differ (both resolved to '{smtp}')."
+            )));
+        }
+        Ok((smtp, preview))
+    }
+
     /// Validates and normalizes `MAIL_PREVIEW_PATH` as a clean root-relative prefix (e.g. `"/_mail"`).
     pub fn normalized_preview_path(&self) -> Result<String, MailKitError> {
         let trimmed = self.preview_path.trim().trim_end_matches('/');
@@ -330,6 +343,27 @@ impl MailKitConfig {
             return Err(MailKitError::InvalidConfig(format!(
                 "MAIL_HOST '{host}' is not a valid hostname or IP address."
             )));
+        }
+        if host.parse::<IpAddr>().is_err() {
+            if host.contains(':') {
+                return Err(MailKitError::InvalidConfig(
+                    "MAIL_HOST must contain only a hostname or IP address; configure the port separately using MAIL_PORT.".into(),
+                ));
+            }
+            let valid_dns = host.split('.').all(|label| {
+                !label.is_empty()
+                    && label.len() <= 63
+                    && !label.starts_with('-')
+                    && !label.ends_with('-')
+                    && label
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+            });
+            if !valid_dns {
+                return Err(MailKitError::InvalidConfig(format!(
+                    "MAIL_HOST '{host}' is not a valid hostname or IP address."
+                )));
+            }
         }
 
         let encryption = self.parsed_encryption()?;
@@ -388,7 +422,7 @@ pub fn is_preview_allowed(config: &MailKitConfig, env: &Environment) -> bool {
     }
 }
 
-fn is_production_env(env: &Environment) -> bool {
+pub(crate) fn is_production_env(env: &Environment) -> bool {
     env.is_production()
         || env.as_str().eq_ignore_ascii_case("production")
         || env.as_str().eq_ignore_ascii_case("prod")

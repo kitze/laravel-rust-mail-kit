@@ -125,15 +125,23 @@ fn validate_support_email(raw: &str) -> Result<String, MailKitError> {
         )));
     };
     if local.is_empty()
+        || local.len() > 64
+        || local.starts_with('.')
+        || local.ends_with('.')
+        || local.contains("..")
         || domain.is_empty()
         || domain.contains('@')
-        || domain.starts_with('.')
-        || domain.ends_with('.')
-        || domain.contains("..")
         || !domain.contains('.')
-        || !domain
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-'))
+        || domain.split('.').any(|label| {
+            label.is_empty()
+                || label.len() > 63
+                || label.starts_with('-')
+                || label.ends_with('-')
+                || !label
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        })
+        || trimmed.parse::<lettre::Address>().is_err()
     {
         return Err(MailKitError::InvalidBrand(format!(
             "Invalid support email '{trimmed}'."

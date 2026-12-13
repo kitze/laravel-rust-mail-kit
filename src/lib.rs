@@ -30,7 +30,8 @@ pub use crate::config::{
 };
 pub use crate::error::MailKitError;
 pub use crate::preview::{
-    PreviewAttachment, PreviewEmail, PreviewMailbox, PreviewTransport, render_inbox_html,
+    PreviewAttachment, PreviewEmail, PreviewEmailSummary, PreviewMailbox, PreviewTransport,
+    render_inbox_html,
 };
 pub use crate::smtp::SmtpTransport;
 pub use crate::templates::{
@@ -48,8 +49,10 @@ impl ServiceProvider for MailKitServiceProvider {
     fn config(&self, config: &mut Config, env: &Env) {
         config.discover(env!("CARGO_CRATE_NAME"), env);
         let kit = config.section::<MailKitConfig>().clone();
-        let smtp_mailer = kit.normalized_smtp_mailer_name().to_owned();
-        let preview_mailer = kit.normalized_preview_mailer_name().to_owned();
+        let (smtp_mailer, preview_mailer) = match kit.validate_mailer_names() {
+            Ok((smtp, preview)) => (smtp.to_owned(), preview.to_owned()),
+            Err(err) => panic!("{err}"),
+        };
 
         config
             .mail
@@ -73,13 +76,26 @@ impl ServiceProvider for MailKitServiceProvider {
         });
 
         app.mail().extend("preview", async |app, _definition| {
+            if crate::config::is_production_env(&app.config().app.env) {
+                return Err(MailKitError::InvalidConfig(
+                    "The preview mail transport is unavailable in production.".into(),
+                )
+                .into());
+            }
             let mailbox = app.resolve::<PreviewMailbox>().await?;
             Ok(PreviewTransport::new((*mailbox).clone()))
         });
 
-        let prefix = cfg
-            .normalized_preview_path()
-            .unwrap_or_else(|_| DEFAULT_MAIL_PREVIEW_PATH.to_owned());
+        let prefix = match cfg.normalized_preview_path() {
+            Ok(prefix) => prefix,
+            Err(err) => {
+                tracing::error!(
+                    error = %err,
+                    "Invalid MAIL_PREVIEW_PATH configuration; preview routes not registered"
+                );
+                return;
+            }
+        };
         let messages_path = format!("{prefix}/api/messages");
         let message_path = format!("{prefix}/api/messages/{{id}}");
         let clear_path = format!("{prefix}/api/clear");
